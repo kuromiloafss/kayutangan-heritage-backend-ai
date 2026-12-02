@@ -81,7 +81,11 @@ function saring(items, kandidat) {
 }
 
 async function recommendNearby(gemini, input) {
-  if (input.kandidat.length === 0) return { rekomendasi: [], model: null };
+  if (input.kandidat.length === 0) {
+    // Tanpa kandidat dari database: tidak ada yang bisa direkomendasikan
+    // (Gemini tidak dipanggil agar tidak mengarang tempat).
+    return { rekomendasi: [], model: null, pesan: 'Tidak ada kandidat tempat wisata untuk direkomendasikan.' };
+  }
   const result = await gemini.generate({
     systemInstruction: SYSTEM_INSTRUCTION,
     prompt: buildPrompt(input),

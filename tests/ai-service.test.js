@@ -154,6 +154,7 @@ describe('POST /v1/nearby-recommendation', () => {
     });
     const res = await kirim(app, { kandidat: [] });
     expect(res.body.data.rekomendasi).toEqual([]);
+    expect(res.body.data.pesan).toMatch(/Tidak ada kandidat/);
     expect(dipanggil).toBe(false);
   });
 
@@ -176,3 +177,90 @@ describe('POST /v1/nearby-recommendation', () => {
   });
 });
 
+
+describe('root, health, method & error konfigurasi Gemini', () => {
+  const kandidat = [{ id: 11, nama: 'Kopi Lonceng', kategori: 'Kuliner', jarak_meter: 40, status: 'buka' }];
+
+  test('GET / menampilkan info service & daftar endpoint (bukan NOT_FOUND)', async () => {
+    const res = await request(appWith(async () => geminiText('[]'))).get('/');
+    expect(res.status).toBe(200);
+    expect(res.body.data.endpoints.map((e) => `${e.method} ${e.path}`)).toEqual(
+      expect.arrayContaining(['GET /health', 'POST /v1/nearby-recommendation']),
+    );
+  });
+
+  test('GET /health: status + model + status konfigurasi, tanpa nilai API key', async () => {
+    const app = createApp({
+      internalApiKey: KEY,
+      gemini: createGeminiClient(geminiConfig, { fetchImpl: async () => geminiText('ok') }),
+      logger: silentLogger,
+      status: () => ({ gemini_api_key_terisi: true, gemini_siap: true, gemini_error: null }),
+    });
+    const res = await request(app).get('/health');
+    expect(res.body.data).toMatchObject({ status: 'up', model: 'gemini-2.5-flash', gemini_api_key_terisi: true, gemini_siap: true });
+    expect(JSON.stringify(res.body)).not.toContain('test-gemini-key');
+  });
+
+  test('GET ke endpoint POST → 405 dengan petunjuk (bukan 404); path asing → 404', async () => {
+    const app = appWith(async () => geminiText('[]'));
+    const res = await request(app).get('/v1/nearby-recommendation');
+    expect(res.status).toBe(405);
+    expect(res.body.error.code).toBe('METHOD_NOT_ALLOWED');
+    expect(res.headers.allow).toBe('POST');
+    expect((await request(app).get('/tidak-ada')).body.error.code).toBe('NOT_FOUND');
+  });
+
+  const logs = [];
+  const appLog = (fetchImpl) =>
+    createApp({
+      internalApiKey: KEY,
+      gemini: createGeminiClient(geminiConfig, { fetchImpl }),
+      logger: { warn: (m) => logs.push(m), error: (m) => logs.push(m) },
+    });
+  const kirim = (app) => request(app).post('/v1/nearby-recommendation').set('X-Internal-Key', KEY).send({ kandidat });
+
+  test.each([
+    [404, { error: { code: 404, status: 'NOT_FOUND', message: 'This model models/gemini-2.5-flash is no longer available to new users.' } }, /model "gemini-2\.5-flash" tidak tersedia/],
+    [400, { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'API key not valid. key=test-gemini-key', details: [{ reason: 'API_KEY_INVALID' }] } }, /GEMINI_API_KEY tidak valid/],
+    [403, { error: { code: 403, status: 'PERMISSION_DENIED', message: 'denied' } }, /tidak punya akses/],
+  ])('Gemini HTTP %s → 502 AI_CONFIG_ERROR; log menjelaskan penyebab; key tidak bocor; tanpa rekomendasi palsu', async (status, body, penyebab) => {
+    logs.length = 0;
+    const res = await kirim(appLog(async () => jsonResponse(status, body)));
+    expect(res.status).toBe(502);
+    expect(res.body).toEqual({ success: false, message: 'Layanan AI belum dikonfigurasi dengan benar.', error: { code: 'AI_CONFIG_ERROR' } });
+    expect(res.body.data).toBeUndefined();
+    expect(logs.join('\n')).toMatch(penyebab);
+    expect(logs.join('\n')).toContain(`Gemini HTTP ${status}`);
+    expect(logs.join('\n')).not.toContain('test-gemini-key');
+  });
+
+  test('check(): sukses → ok; model tidak tersedia → detail jelas', async () => {
+    expect(await createGeminiClient(geminiConfig, { fetchImpl: async () => geminiText('ok') }).check()).toEqual({ ok: true });
+    const gagal = await createGeminiClient(geminiConfig, {
+      fetchImpl: async () => jsonResponse(404, { error: { status: 'NOT_FOUND', message: 'no longer available' } }),
+    }).check();
+    expect(gagal).toMatchObject({ ok: false, code: 'AI_CONFIG_ERROR' });
+    expect(gagal.detail).toMatch(/GEMINI_MODEL/);
+  });
+});
+
+describe('validasi konfigurasi', () => {
+  const muat = (env) => {
+    jest.resetModules();
+    const simpan = { ...process.env };
+    Object.assign(process.env, env);
+    try {
+      return require('../src/config').configErrors();
+    } finally {
+      process.env = simpan;
+    }
+  };
+
+  test('API key kosong / internal key pendek → pesan jelas tanpa nilai secret', () => {
+    const errs = muat({ GEMINI_API_KEY: '', INTERNAL_API_KEY: 'pendek' });
+    expect(errs.join('\n')).toMatch(/GEMINI_API_KEY kosong/);
+    expect(errs.join('\n')).toMatch(/INTERNAL_API_KEY wajib minimal 32/);
+    expect(errs.join('\n')).not.toContain('pendek');
+    expect(muat({})).toEqual([]);
+  });
+});

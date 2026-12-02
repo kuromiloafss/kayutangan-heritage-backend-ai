@@ -35,16 +35,52 @@ const nearbySchema = z.object({
 
 const fail = (res, status, code, message) => res.status(status).json({ success: false, message, error: { code } });
 
+const ENDPOINTS = [
+  { method: 'GET', path: '/health', auth: false, keterangan: 'Status AI Service' },
+  { method: 'POST', path: '/v1/nearby-recommendation', auth: true, keterangan: 'Rekomendasi tempat terdekat (dipanggil Backend Utama)' },
+  { method: 'POST', path: '/v1/route-suggestion', auth: true, keterangan: 'Saran langkah rute (dipanggil Backend Utama)' },
+];
+
 /**
- * @param {{ internalApiKey: string, gemini: { generate: Function }, logger?: Console }} deps
+ * @param {{
+ *   internalApiKey: string,
+ *   gemini: { generate: Function, model?: string },
+ *   logger?: Console,
+ *   status?: () => { gemini_api_key_terisi: boolean, gemini_siap: boolean | null, gemini_error?: string | null },
+ * }} deps
  */
-function createApp({ internalApiKey, gemini, logger = console }) {
+function createApp({ internalApiKey, gemini, logger = console, status = () => ({}) }) {
   const app = express();
   app.disable('x-powered-by');
   app.use(helmet());
   app.use(express.json({ limit: '20kb' }));
 
-  app.get('/health', (_req, res) => res.json({ success: true, message: 'OK', data: { status: 'up' } }));
+  // Info service saat dibuka dari browser (bukan endpoint rekomendasi).
+  app.get('/', (_req, res) =>
+    res.json({
+      success: true,
+      message: 'Kayutangan AI Service berjalan. Service internal: endpoint /v1 hanya untuk Backend Utama (header X-Internal-Key).',
+      data: { service: 'kayutangan-backend-ai', endpoints: ENDPOINTS },
+    }),
+  );
+
+  // Status service + konfigurasi Gemini (tanpa nilai API key).
+  app.get('/health', (_req, res) =>
+    res.json({
+      success: true,
+      message: 'OK',
+      data: { status: 'up', model: gemini.model || null, ...status() },
+    }),
+  );
+
+  // Endpoint AI hanya menerima POST: beri pesan jelas bila dibuka via browser.
+  for (const { path, method } of ENDPOINTS.filter((e) => e.method === 'POST')) {
+    app.all(path, (req, res, next) => {
+      if (req.method === method) return next();
+      res.set('Allow', method);
+      return fail(res, 405, 'METHOD_NOT_ALLOWED', `Gunakan ${method} ${path} dengan header X-Internal-Key.`);
+    });
+  }
 
   const v1 = express.Router();
   v1.use(internalAuth(internalApiKey));
@@ -69,7 +105,7 @@ function createApp({ internalApiKey, gemini, logger = console }) {
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, _next) => {
     if (err instanceof AiError) {
-      logger.warn(`[ai] ${req.path} ${err.code}`);
+      logger.warn(`[ai] ${req.method} ${req.path} ${err.code}${err.detail ? ` — ${err.detail}` : ''}`);
       return fail(res, err.status, err.code, err.message);
     }
     if (err.type === 'entity.parse.failed') return fail(res, 400, 'VALIDATION_ERROR', 'Format JSON tidak valid.');
